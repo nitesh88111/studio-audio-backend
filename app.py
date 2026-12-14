@@ -6,18 +6,40 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
-MAX_BYTES = 50 * 1024 * 1024  # 50 MB limit
+MAX_BYTES = 50 * 1024 * 1024  # 50 MB limit to match frontend
 COOKIES_PATH = "/etc/secrets/cookies.txt"
 
-# In-memory room storage for the 4-digit code system
-# Format: { '4829': { 'host': 'device_id', 'playlist': [], 'state': 'pause', 'current_track': None, 'members': 1, 'requests': [] } }
-rooms = {}
+# --- In-Memory 4-Digit Group Rooms (Max 5 people per room) ---
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+MAX_ROOM_MEMBERS = 5
+ROOM_TTL_SECONDS = 6 * 60 * 60  # Auto-clean inactive rooms after 6 hours
+
+
+def cleanup_old_rooms():
+    now = time.time()
+    expired = [code for code, r in ROOMS.items() if now - r["updatedAt"] > ROOM_TTL_SECONDS]
+    for code in expired:
+        del ROOMS[code]
+
+
+def serialize_room(room):
+    return {
+        "code": room["code"],
+        "tracks": room["tracks"],
+        "currentIndex": room["currentIndex"],
+        "isPlaying": room["isPlaying"],
+        "members": room["members"],
+        "commandSeq": room["commandSeq"],
+    }
 
 
 def normalize_youtube_shorts(url: str) -> str:
@@ -59,7 +81,105 @@ def health():
     })
 
 
-# --- Audio Extraction Route ---
+@app.post("/room/create")
+def create_room():
+    data = request.get_json(silent=True) or {}
+    tracks = data.get("tracks") or []
+    if not isinstance(tracks, list):
+        tracks = []
+
+    custom_code = str(data.get("password") or data.get("code") or "").strip()
+
+    with ROOMS_LOCK:
+        cleanup_old_rooms()
+        if re.fullmatch(r"\d{4}", custom_code) and custom_code not in ROOMS:
+            code = custom_code
+        else:
+            code = f"{random.randint(1000, 9999)}"
+            while code in ROOMS:
+                code = f"{random.randint(1000, 9999)}"
+
+        ROOMS[code] = {
+            "code": code,
+            "tracks": [str(t) for t in tracks],
+            "currentIndex": 0,
+            "isPlaying": False,
+            "members": 1,
+            "commandSeq": 0,
+            "updatedAt": time.time(),
+        }
+        return jsonify(serialize_room(ROOMS[code])), 201
+
+
+@app.post("/room/join")
+def join_room():
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code") or "").strip()
+
+    with ROOMS_LOCK:
+        cleanup_old_rooms()
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"error": "Group not found. Check the 4-digit code."}), 404
+        if room["members"] >= MAX_ROOM_MEMBERS:
+            return jsonify({"error": "This group is full (max 5 people)."}), 403
+
+        room["members"] += 1
+        room["updatedAt"] = time.time()
+        return jsonify(serialize_room(room))
+
+
+@app.get("/room/state")
+def get_room_state():
+    code = str(request.args.get("code") or "").strip()
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"error": "Group not found."}), 404
+        return jsonify(serialize_room(room))
+
+
+@app.post("/room/command")
+def room_command():
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code") or "").strip()
+    action = str(data.get("action") or "").strip()
+
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"error": "Group not found."}), 404
+
+        if action == "setTracks":
+            tracks = data.get("tracks") or []
+            room["tracks"] = [str(t) for t in tracks] if isinstance(tracks, list) else []
+            room["currentIndex"] = 0
+            room["isPlaying"] = False
+        elif action == "play":
+            room["isPlaying"] = True
+        elif action == "pause":
+            room["isPlaying"] = False
+        elif action == "next":
+            if room["tracks"]:
+                room["currentIndex"] = (room["currentIndex"] + 1) % len(room["tracks"])
+                room["isPlaying"] = True
+        elif action == "prev":
+            if room["tracks"]:
+                room["currentIndex"] = (room["currentIndex"] - 1) % len(room["tracks"])
+                room["isPlaying"] = True
+        elif action == "select":
+            idx = data.get("index")
+            if isinstance(idx, int) and 0 <= idx < len(room["tracks"]):
+                room["currentIndex"] = idx
+                room["isPlaying"] = True
+        else:
+            return jsonify({"error": "Unknown command."}), 400
+
+        room["commandSeq"] += 1
+        room["updatedAt"] = time.time()
+        return jsonify(serialize_room(room))
+
+
 @app.post("/extract-audio")
 def extract_audio():
     data = request.get_json(silent=True) or {}
@@ -92,11 +212,11 @@ def extract_audio():
             raw_err = (result.stderr or result.stdout or "").strip()
             print("yt-dlp error:", raw_err, flush=True)
             err_lower = raw_err.lower()
-            if any(k in err_lower for k in ["confirm you're not a bot", "sign in", "login"]):
+            if "confirm you're not a bot" in err_lower or "sign in" in err_lower or "login" in err_lower:
                 return jsonify({"error": "Platform requested sign-in (bot check on cloud server)."}), 403
-            if any(k in err_lower for k in ["private", "403"]):
+            if "private" in err_lower or "403" in err_lower:
                 return jsonify({"error": "This video is private or restricted and cannot be imported."}), 403
-            if any(k in err_lower for k in ["unavailable", "not found", "404"]):
+            if "unavailable" in err_lower or "not found" in err_lower or "404" in err_lower:
                 return jsonify({"error": "Video or audio source was not found or is unavailable."}), 404
             last_line = raw_err.splitlines()[-1] if raw_err else "Unknown extraction error"
             return jsonify({"error": f"Extraction failed: {last_line[:180]}"}), 422
@@ -151,103 +271,3 @@ def extract_audio():
         return jsonify({"error": f"Unexpected server error: {str(exc)[:150]}"}), 500
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-
-
-# --- 4-Digit Group Room API Routes ---
-@app.post("/room/create")
-def create_room():
-    data = request.get_json(silent=True) or {}
-    device_id = data.get("deviceId", str(random.randint(1000, 9999)))
-
-    # Generate a unique 4-digit code
-    code = f"{random.randint(1000, 9999)}"
-    while code in rooms:
-        code = f"{random.randint(1000, 9999)}"
-
-    rooms[code] = {
-        "host": device_id,
-        "playlist": [],
-        "state": "idle",  # idle, playing, paused
-        "currentTrack": None,
-        "currentTime": 0,
-        "members": 1,
-        "requests": [],  # List of {id, title, requestedBy}
-    }
-
-    return jsonify({"status": "ok", "code": code})
-
-
-@app.post("/room/join")
-def join_room():
-    data = request.get_json(silent=True) or {}
-    code = data.get("code", "").strip()
-
-    if code not in rooms:
-        return jsonify({"error": "Room not found. Check the 4-digit code."}), 404
-
-    if rooms[code]["members"] >= 5:
-        return jsonify({"error": "Room is full (max 5 members allowed)."}), 403
-
-    rooms[code]["members"] += 1
-    return jsonify({"status": "joined", "code": code, "roomState": rooms[code]})
-
-
-@app.get("/room/state")
-def get_room_state():
-    code = request.args.get("code", "").strip()
-    if code not in rooms:
-        return jsonify({"error": "Room not found."}), 404
-    return jsonify(rooms[code])
-
-
-@app.post("/room/command")
-def room_command():
-    data = request.get_json(silent=True) or {}
-    code = data.get("code", "").strip()
-    action = data.get("action")  # play, pause, next, prev, selectTrack, seek, requestTrack, approveRequest
-
-    if code not in rooms:
-        return jsonify({"error": "Room not found."}), 404
-
-    room = rooms[code]
-
-    if action in ["play", "pause"]:
-        room["state"] = action
-    elif action == "next" and room["playlist"]:
-        # Simple cycling for demo
-        idx = 0
-        if room["currentTrack"]:
-            curr_id = room["currentTrack"].get("id")
-            for i, t in enumerate(room["playlist"]):
-                if t.get("id") == curr_id:
-                    idx = (i + 1) % len(room["playlist"])
-                    break
-        room["currentTrack"] = room["playlist"][idx]
-        room["currentTime"] = 0
-        room["state"] = "playing"
-    elif action == "selectTrack":
-        track = data.get("track")
-        if track:
-            room["currentTrack"] = track
-            room["currentTime"] = 0
-            room["state"] = "playing"
-    elif action == "seek":
-        room["currentTime"] = data.get("time", 0)
-    elif action == "requestTrack":
-        track_info = data.get("track")  # {id, title, requestedBy}
-        if track_info:
-            room["requests"].append(track_info)
-    elif action == "approveRequest":
-        req_id = data.get("requestId")
-        req = next((r for r in room["requests"] if r.get("id") == req_id), None)
-        if req:
-            room["playlist"].append(req)
-            room["currentTrack"] = req
-            room["state"] = "playing"
-            room["requests"] = [r for r in room["requests"] if r.get("id") != req_id]
-
-    return jsonify({"status": "ok", "roomState": room})
-
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
