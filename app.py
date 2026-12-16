@@ -1,273 +1,368 @@
-import glob
-import io
+ import glob
 import os
-import random
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
+
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
-MAX_BYTES = 50 * 1024 * 1024  # 50 MB limit to match frontend
-COOKIES_PATH = "/etc/secrets/cookies.txt"
+COOKIES_SECRET_PATH = "/etc/secrets/cookies.txt"
+MAX_AUDIO_BYTES = 50 * 1024 * 1024
+ROOM_TTL_SECONDS = 6 * 3600
 
-# --- In-Memory 4-Digit Group Rooms (Max 5 people per room) ---
-ROOMS = {}
 ROOMS_LOCK = threading.Lock()
-MAX_ROOM_MEMBERS = 5
-ROOM_TTL_SECONDS = 6 * 60 * 60  # Auto-clean inactive rooms after 6 hours
+ROOMS = {}
 
 
 def cleanup_old_rooms():
     now = time.time()
-    expired = [code for code, r in ROOMS.items() if now - r["updatedAt"] > ROOM_TTL_SECONDS]
+    expired = [
+        code for code, r in ROOMS.items()
+        if now - r.get("updatedAt", now) > ROOM_TTL_SECONDS
+    ]
     for code in expired:
-        del ROOMS[code]
+        ROOMS.pop(code, None)
 
 
 def serialize_room(room):
     return {
         "code": room["code"],
+        "name": room["name"],
         "tracks": room["tracks"],
         "currentIndex": room["currentIndex"],
         "isPlaying": room["isPlaying"],
+        "repeatMode": room["repeatMode"],
         "members": room["members"],
+        "maxMembers": room["maxMembers"],
         "commandSeq": room["commandSeq"],
+        "controlMode": room["controlMode"],
+        "approvalRequired": room["controlMode"] == "approval",
+        "pendingRequests": room["pendingRequests"],
     }
 
 
-def normalize_youtube_shorts(url: str) -> str:
-    match = re.match(r"^https?://(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]+)", url)
-    if match:
-        return f"https://www.youtube.com/watch?v={match.group(1)}"
-    return url
+def apply_room_action(room, action, index=None, tracks=None, repeat_mode=None, control_mode=None):
+    total = len(room["tracks"])
+    if action == "play":
+        if index is not None and total > 0:
+            room["currentIndex"] = max(0, min(int(index), total - 1))
+        room["isPlaying"] = True
+    elif action == "pause":
+        room["isPlaying"] = False
+    elif action == "next":
+        if total > 0:
+            room["currentIndex"] = (room["currentIndex"] + 1) % total
+        room["isPlaying"] = True
+    elif action == "prev":
+        if total > 0:
+            room["currentIndex"] = (room["currentIndex"] - 1) % total
+        room["isPlaying"] = True
+    elif action == "select":
+        if index is not None and total > 0:
+            room["currentIndex"] = max(0, min(int(index), total - 1))
+        room["isPlaying"] = True
+    elif action == "repeat":
+        if repeat_mode in ("off", "one", "all"):
+            room["repeatMode"] = repeat_mode
+    elif action == "tracks":
+        if isinstance(tracks, list):
+            room["tracks"] = tracks
+            if len(tracks) == 0:
+                room["currentIndex"] = 0
+                room["isPlaying"] = False
+            elif room["currentIndex"] >= len(tracks):
+                room["currentIndex"] = 0
+    elif action == "mode":
+        if control_mode in ("approval", "direct"):
+            room["controlMode"] = control_mode
+
+    if control_mode in ("approval", "direct"):
+        room["controlMode"] = control_mode
+
+    room["commandSeq"] += 1
+    room["updatedAt"] = time.time()
 
 
-def run_yt_dlp(url: str, output_template: str, cookies_file=None, extra_args=None):
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-warnings",
-        "--force-ipv4",
-        "--concurrent-fragments",
-        "4",
-        "--user-agent",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "-f",
-        "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
-        "-o",
-        output_template,
-    ]
-    if cookies_file:
-        cmd.extend(["--cookies", cookies_file])
-    if extra_args:
-        cmd.extend(extra_args)
-    cmd.append(url)
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=95)
-
-
-@app.get("/")
+@app.route("/", methods=["GET"])
 def health():
     return jsonify({
         "status": "ok",
         "service": "Studio.2.O Audio Backend",
-        "cookies_loaded": os.path.exists(COOKIES_PATH),
+        "cookies_loaded": os.path.exists(COOKIES_SECRET_PATH),
     })
 
 
-@app.post("/room/create")
-def create_room():
+@app.route("/room/create", methods=["POST"])
+def room_create():
     data = request.get_json(silent=True) or {}
+    name = str(data.get("name", "")).strip() or "Event Group"
+    password = str(data.get("password", "")).strip()
     tracks = data.get("tracks") or []
     if not isinstance(tracks, list):
         tracks = []
 
-    custom_code = str(data.get("password") or data.get("code") or "").strip()
+    if not re.fullmatch(r"\d{4}", password):
+        return jsonify({"error": "Password must be exactly 4 digits."}), 400
+
+    mode = data.get("controlMode")
+    if mode not in ("approval", "direct"):
+        mode = "approval" if data.get("approvalRequired", True) else "direct"
 
     with ROOMS_LOCK:
         cleanup_old_rooms()
-        if re.fullmatch(r"\d{4}", custom_code) and custom_code not in ROOMS:
-            code = custom_code
-        else:
-            code = f"{random.randint(1000, 9999)}"
-            while code in ROOMS:
-                code = f"{random.randint(1000, 9999)}"
+        code = uuid.uuid4().hex[:6].upper()
+        while code in ROOMS:
+            code = uuid.uuid4().hex[:6].upper()
 
-        ROOMS[code] = {
+        room = {
             "code": code,
-            "tracks": [str(t) for t in tracks],
+            "name": name[:60],
+            "password": password,
+            "tracks": tracks,
             "currentIndex": 0,
             "isPlaying": False,
+            "repeatMode": "off",
             "members": 1,
-            "commandSeq": 0,
+            "maxMembers": 5,
+            "commandSeq": 1,
+            "controlMode": mode,
+            "pendingRequests": [],
             "updatedAt": time.time(),
         }
-        return jsonify(serialize_room(ROOMS[code])), 201
+        ROOMS[code] = room
+        return jsonify({"room": serialize_room(room)})
 
 
-@app.post("/room/join")
-def join_room():
+@app.route("/room/list", methods=["GET"])
+def room_list():
+    with ROOMS_LOCK:
+        cleanup_old_rooms()
+        rooms = [
+            {
+                "code": r["code"],
+                "name": r["name"],
+                "members": r["members"],
+                "maxMembers": r["maxMembers"],
+            }
+            for r in sorted(ROOMS.values(), key=lambda x: x["updatedAt"], reverse=True)
+        ]
+        return jsonify({"rooms": rooms})
+
+
+@app.route("/room/join", methods=["POST"])
+def room_join():
     data = request.get_json(silent=True) or {}
-    code = str(data.get("code") or "").strip()
+    code = str(data.get("code", "")).strip().upper()
+    password = str(data.get("password", "")).strip()
 
     with ROOMS_LOCK:
         cleanup_old_rooms()
         room = ROOMS.get(code)
         if not room:
-            return jsonify({"error": "Group not found. Check the 4-digit code."}), 404
-        if room["members"] >= MAX_ROOM_MEMBERS:
-            return jsonify({"error": "This group is full (max 5 people)."}), 403
+            return jsonify({"error": "Group not found or has ended."}), 404
+        if room["password"] != password:
+            return jsonify({"error": "Incorrect 4-digit password."}), 403
+        if room["members"] >= room["maxMembers"]:
+            return jsonify({"error": f"Group is full (max {room['maxMembers']} members)."}), 403
 
         room["members"] += 1
         room["updatedAt"] = time.time()
-        return jsonify(serialize_room(room))
+        return jsonify({"room": serialize_room(room)})
 
 
-@app.get("/room/state")
-def get_room_state():
-    code = str(request.args.get("code") or "").strip()
+@app.route("/room/state", methods=["GET"])
+def room_state():
+    code = str(request.args.get("code", "")).strip().upper()
     with ROOMS_LOCK:
         room = ROOMS.get(code)
         if not room:
             return jsonify({"error": "Group not found."}), 404
-        return jsonify(serialize_room(room))
+        return jsonify({"room": serialize_room(room)})
 
 
-@app.post("/room/command")
+@app.route("/room/command", methods=["POST"])
 def room_command():
     data = request.get_json(silent=True) or {}
-    code = str(data.get("code") or "").strip()
-    action = str(data.get("action") or "").strip()
+    code = str(data.get("code", "")).strip().upper()
+    action = str(data.get("action", "")).strip()
 
     with ROOMS_LOCK:
         room = ROOMS.get(code)
         if not room:
             return jsonify({"error": "Group not found."}), 404
 
-        if action == "setTracks":
-            tracks = data.get("tracks") or []
-            room["tracks"] = [str(t) for t in tracks] if isinstance(tracks, list) else []
-            room["currentIndex"] = 0
-            room["isPlaying"] = False
-        elif action == "play":
-            room["isPlaying"] = True
-        elif action == "pause":
-            room["isPlaying"] = False
-        elif action == "next":
-            if room["tracks"]:
-                room["currentIndex"] = (room["currentIndex"] + 1) % len(room["tracks"])
-                room["isPlaying"] = True
-        elif action == "prev":
-            if room["tracks"]:
-                room["currentIndex"] = (room["currentIndex"] - 1) % len(room["tracks"])
-                room["isPlaying"] = True
-        elif action == "select":
-            idx = data.get("index")
-            if isinstance(idx, int) and 0 <= idx < len(room["tracks"]):
-                room["currentIndex"] = idx
-                room["isPlaying"] = True
-        else:
-            return jsonify({"error": "Unknown command."}), 400
+        mode = data.get("controlMode")
+        if mode not in ("approval", "direct") and isinstance(data.get("approvalRequired"), bool):
+            mode = "approval" if data["approvalRequired"] else "direct"
 
-        room["commandSeq"] += 1
+        apply_room_action(
+            room,
+            action=action,
+            index=data.get("index"),
+            tracks=data.get("tracks"),
+            repeat_mode=data.get("repeatMode"),
+            control_mode=mode,
+        )
+        return jsonify({"room": serialize_room(room)})
+
+
+@app.route("/room/request", methods=["POST"])
+def room_request():
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code", "")).strip().upper()
+
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"error": "Group not found."}), 404
+
+        req_item = {
+            "id": uuid.uuid4().hex[:10],
+            "action": str(data.get("action", "select")),
+            "index": data.get("index"),
+            "trackName": data.get("trackName"),
+            "repeatMode": data.get("repeatMode"),
+            "requestedBy": str(data.get("requestedBy") or "Member").strip()[:24] or "Member",
+            "createdAt": int(time.time() * 1000),
+        }
+        room["pendingRequests"].append(req_item)
+        room["pendingRequests"] = room["pendingRequests"][-20:]
         room["updatedAt"] = time.time()
-        return jsonify(serialize_room(room))
+        return jsonify({"room": serialize_room(room)})
 
 
-@app.post("/extract-audio")
+@app.route("/room/approve", methods=["POST"])
+def room_approve():
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code", "")).strip().upper()
+    request_id = str(data.get("requestId", "")).strip()
+    approved = bool(data.get("approved", False))
+
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"error": "Group not found."}), 404
+
+        matched = None
+        remaining = []
+        for item in room["pendingRequests"]:
+            if item["id"] == request_id and matched is None:
+                matched = item
+            else:
+                remaining.append(item)
+        room["pendingRequests"] = remaining
+
+        if approved:
+            act = (matched or {}).get("action") or data.get("action") or "select"
+            idx = (matched or {}).get("index")
+            if idx is None:
+                idx = data.get("index")
+            rep = (matched or {}).get("repeatMode") or data.get("repeatMode")
+            apply_room_action(room, action=act, index=idx, repeat_mode=rep)
+        else:
+            room["updatedAt"] = time.time()
+
+        return jsonify({"room": serialize_room(room)})
+
+
+def normalize_url(raw_url):
+    url = raw_url.strip()
+    m = re.match(r"https?://(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]+)", url)
+    if m:
+        return f"https://www.youtube.com/watch?v={m.group(1)}"
+    return url
+
+
+@app.route("/extract-audio", methods=["POST"])
 def extract_audio():
     data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
+    raw_url = str(data.get("url", "")).strip()
+    if not raw_url:
+        return jsonify({"error": "Missing URL"}), 400
 
-    if not url.startswith(("http://", "https://")):
-        return jsonify({"error": "Please provide a valid http:// or https:// URL."}), 400
-
-    url = normalize_youtube_shorts(url)
+    url = normalize_url(raw_url)
     tmpdir = tempfile.mkdtemp(prefix="studio_audio_")
+
     try:
-        output_template = os.path.join(tmpdir, "audio.%(ext)s")
+        out_template = os.path.join(tmpdir, "track.%(ext)s")
+        cmd = [
+            "yt-dlp",
+            "--no-playlist",
+            "--concurrent-fragments", "4",
+            "--max-filesize", "50M",
+            "-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+            "-o", out_template,
+        ]
 
-        cookies_file = None
-        if os.path.exists(COOKIES_PATH):
-            cookies_file = os.path.join(tmpdir, "cookies.txt")
-            shutil.copy2(COOKIES_PATH, cookies_file)
+        if os.path.exists(COOKIES_SECRET_PATH):
+            cookie_copy = os.path.join(tmpdir, "cookies.txt")
+            shutil.copyfile(COOKIES_SECRET_PATH, cookie_copy)
+            cmd.extend(["--cookies", cookie_copy])
 
-        result = run_yt_dlp(url, output_template, cookies_file=cookies_file)
+        cmd.append(url)
 
-        if result.returncode != 0:
-            result = run_yt_dlp(
-                url,
-                output_template,
-                cookies_file=cookies_file,
-                extra_args=["--extractor-args", "youtube:player_client=android,web_embedded"],
-            )
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=80,
+        )
 
-        if result.returncode != 0:
-            raw_err = (result.stderr or result.stdout or "").strip()
-            print("yt-dlp error:", raw_err, flush=True)
-            err_lower = raw_err.lower()
-            if "confirm you're not a bot" in err_lower or "sign in" in err_lower or "login" in err_lower:
-                return jsonify({"error": "Platform requested sign-in (bot check on cloud server)."}), 403
-            if "private" in err_lower or "403" in err_lower:
-                return jsonify({"error": "This video is private or restricted and cannot be imported."}), 403
-            if "unavailable" in err_lower or "not found" in err_lower or "404" in err_lower:
-                return jsonify({"error": "Video or audio source was not found or is unavailable."}), 404
-            last_line = raw_err.splitlines()[-1] if raw_err else "Unknown extraction error"
-            return jsonify({"error": f"Extraction failed: {last_line[:180]}"}), 422
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "Extraction failed").strip()
+            last_line = err_msg.splitlines()[-1] if err_msg else "Extraction failed"
+            return jsonify({"error": last_line}), 400
 
-        downloaded = [p for p in glob.glob(os.path.join(tmpdir, "audio.*")) if not p.endswith(".part")]
-        if not downloaded:
-            return jsonify({"error": "No playable audio stream was found."}), 422
+        files = [
+            f for f in glob.glob(os.path.join(tmpdir, "track.*"))
+            if not f.endswith(".part")
+        ]
+        if not files:
+            return jsonify({"error": "No audio file produced."}), 500
 
-        audio_path = downloaded[0]
-        ext = os.path.splitext(audio_path)[1].lower()
+        filepath = files[0]
+        if os.path.getsize(filepath) > MAX_AUDIO_BYTES:
+            return jsonify({"error": "Audio file exceeds 50 MB limit."}), 413
 
-        if ext == ".m4a":
-            final_path = audio_path
-            mimetype = "audio/mp4"
-            download_name = "extracted.m4a"
-        elif ext == ".mp3":
-            final_path = audio_path
-            mimetype = "audio/mpeg"
-            download_name = "extracted.mp3"
-        else:
-            final_path = os.path.join(tmpdir, "converted.mp3")
-            ff = subprocess.run(
-                ["ffmpeg", "-y", "-i", audio_path, "-vn", "-b:a", "192k", final_path],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if ff.returncode != 0 or not os.path.exists(final_path):
-                return jsonify({"error": "Audio conversion failed."}), 422
-            mimetype = "audio/mpeg"
-            download_name = "extracted.mp3"
+        ext = os.path.splitext(filepath)[1].lower()
+        mime_map = {
+            ".m4a": "audio/mp4",
+            ".mp4": "audio/mp4",
+            ".mp3": "audio/mpeg",
+            ".webm": "audio/webm",
+            ".ogg": "audio/ogg",
+            ".opus": "audio/ogg",
+            ".wav": "audio/wav",
+        }
+        mimetype = mime_map.get(ext, "audio/mpeg")
 
-        size = os.path.getsize(final_path)
-        if size == 0:
-            return jsonify({"error": "Extracted audio file is empty."}), 422
-        if size > MAX_BYTES:
-            return jsonify({"error": "Extracted audio exceeds the 50 MB maximum file size limit."}), 422
-
-        with open(final_path, "rb") as f:
+        with open(filepath, "rb") as f:
             audio_bytes = f.read()
 
+        from io import BytesIO
         return send_file(
-            io.BytesIO(audio_bytes),
+            BytesIO(audio_bytes),
             mimetype=mimetype,
             as_attachment=False,
-            download_name=download_name,
+            download_name=f"audio{ext or '.m4a'}",
         )
     except subprocess.TimeoutExpired:
-        return jsonify({"error": "Audio extraction timed out. Try a shorter video."}), 504
+        return jsonify({"error": "Download timed out on server."}), 504
     except Exception as exc:
-        print("Server error:", repr(exc), flush=True)
-        return jsonify({"error": f"Unexpected server error: {str(exc)[:150]}"}), 500
+        return jsonify({"error": str(exc)}), 500
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
