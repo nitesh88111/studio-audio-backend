@@ -19,7 +19,6 @@ app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 COOKIES_SECRET_PATH = "/etc/secrets/cookies.txt"
-RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = "youtube-mp310.p.rapidapi.com"
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
 ROOM_TTL_SECONDS = 6 * 3600
@@ -414,7 +413,7 @@ def extract_via_rapidapi(youtube_url):
         or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("downloadUrl")
     )
     if not dl_url or not str(dl_url).startswith("http"):
-        return None, f"RapidAPI did not return a download link: {data}"
+        return None, f"No download link in response: {data}"
 
     dl_req = urllib.request.Request(
         str(dl_url),
@@ -440,10 +439,10 @@ def extract_audio():
 
     url = normalize_url(raw_url)
 
-    # 1. Fast path for YouTube: RapidAPI (no weekly cookies needed)
+    # YouTube links use RapidAPI directly and surface exact error if it fails
     if is_youtube_url(url):
         try:
-            result, err = extract_via_rapidapi(url)
+            result, rapid_err = extract_via_rapidapi(url)
             if result is not None:
                 audio_bytes, mimetype = result
                 ext = ".mp3" if "mpeg" in mimetype else ".m4a"
@@ -453,10 +452,11 @@ def extract_audio():
                     as_attachment=False,
                     download_name=f"audio{ext}",
                 )
-        except Exception:
-            pass
+            return jsonify({"error": f"RapidAPI: {rapid_err}"}), 400
+        except Exception as exc:
+            return jsonify({"error": f"RapidAPI error: {exc}"}), 400
 
-    # 2. Fallback / non-YouTube links: yt-dlp
+    # Non-YouTube links (Instagram, SoundCloud, etc.) use yt-dlp
     tmpdir = tempfile.mkdtemp(prefix="studio_audio_")
     try:
         out_template = os.path.join(tmpdir, "track.%(ext)s")
