@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import uuid
+from io import BytesIO
 
 from flask import Flask, jsonify, request, send_file
 from flask_cors import CORS
@@ -17,9 +18,21 @@ CORS(app, resources={r"/*": {"origins": "*"}})
 COOKIES_SECRET_PATH = "/etc/secrets/cookies.txt"
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
 ROOM_TTL_SECONDS = 6 * 3600
+MEMBER_TIMEOUT_SECONDS = 15
 
 ROOMS_LOCK = threading.Lock()
 ROOMS = {}
+
+
+def prune_members(room):
+    now = time.time()
+    active = {
+        mid: meta for mid, meta in room["memberSessions"].items()
+        if now - meta["lastSeen"] <= MEMBER_TIMEOUT_SECONDS
+    }
+    room["memberSessions"] = active
+    # Count Host (1) + active connected members
+    room["members"] = 1 + len(active)
 
 
 def cleanup_old_rooms():
@@ -33,12 +46,15 @@ def cleanup_old_rooms():
 
 
 def serialize_room(room):
+    prune_members(room)
     return {
         "code": room["code"],
         "name": room["name"],
         "tracks": room["tracks"],
         "currentIndex": room["currentIndex"],
         "isPlaying": room["isPlaying"],
+        "currentTime": room.get("currentTime", 0),
+        "duration": room.get("duration", 0),
         "repeatMode": room["repeatMode"],
         "members": room["members"],
         "maxMembers": room["maxMembers"],
@@ -49,7 +65,16 @@ def serialize_room(room):
     }
 
 
-def apply_room_action(room, action, index=None, tracks=None, repeat_mode=None, control_mode=None):
+def apply_room_action(
+    room,
+    action,
+    index=None,
+    tracks=None,
+    repeat_mode=None,
+    control_mode=None,
+    current_time=None,
+    duration=None,
+):
     total = len(room["tracks"])
     if action == "play":
         if index is not None and total > 0:
@@ -60,14 +85,17 @@ def apply_room_action(room, action, index=None, tracks=None, repeat_mode=None, c
     elif action == "next":
         if total > 0:
             room["currentIndex"] = (room["currentIndex"] + 1) % total
+            room["currentTime"] = 0
         room["isPlaying"] = True
     elif action == "prev":
         if total > 0:
             room["currentIndex"] = (room["currentIndex"] - 1) % total
+            room["currentTime"] = 0
         room["isPlaying"] = True
     elif action == "select":
         if index is not None and total > 0:
             room["currentIndex"] = max(0, min(int(index), total - 1))
+            room["currentTime"] = 0
         room["isPlaying"] = True
     elif action == "repeat":
         if repeat_mode in ("off", "one", "all"):
@@ -78,12 +106,26 @@ def apply_room_action(room, action, index=None, tracks=None, repeat_mode=None, c
             if len(tracks) == 0:
                 room["currentIndex"] = 0
                 room["isPlaying"] = False
+                room["currentTime"] = 0
+                room["duration"] = 0
             elif room["currentIndex"] >= len(tracks):
                 room["currentIndex"] = 0
     elif action == "mode":
         if control_mode in ("approval", "direct"):
             room["controlMode"] = control_mode
+    elif action == "progress":
+        # Host heartbeat updating live playback time without bumping commandSeq
+        if current_time is not None:
+            room["currentTime"] = max(0.0, float(current_time))
+        if duration is not None:
+            room["duration"] = max(0.0, float(duration))
+        room["updatedAt"] = time.time()
+        return
 
+    if current_time is not None:
+        room["currentTime"] = max(0.0, float(current_time))
+    if duration is not None:
+        room["duration"] = max(0.0, float(duration))
     if control_mode in ("approval", "direct"):
         room["controlMode"] = control_mode
 
@@ -129,7 +171,10 @@ def room_create():
             "tracks": tracks,
             "currentIndex": 0,
             "isPlaying": False,
+            "currentTime": 0.0,
+            "duration": 0.0,
             "repeatMode": "off",
+            "memberSessions": {},
             "members": 1,
             "maxMembers": 5,
             "commandSeq": 1,
@@ -145,15 +190,15 @@ def room_create():
 def room_list():
     with ROOMS_LOCK:
         cleanup_old_rooms()
-        rooms = [
-            {
+        rooms = []
+        for r in sorted(ROOMS.values(), key=lambda x: x["updatedAt"], reverse=True):
+            prune_members(r)
+            rooms.append({
                 "code": r["code"],
                 "name": r["name"],
                 "members": r["members"],
                 "maxMembers": r["maxMembers"],
-            }
-            for r in sorted(ROOMS.values(), key=lambda x: x["updatedAt"], reverse=True)
-        ]
+            })
         return jsonify({"rooms": rooms})
 
 
@@ -162,6 +207,8 @@ def room_join():
     data = request.get_json(silent=True) or {}
     code = str(data.get("code", "")).strip().upper()
     password = str(data.get("password", "")).strip()
+    nickname = str(data.get("nickname") or "Member").strip()[:24] or "Member"
+    member_id = str(data.get("memberId") or uuid.uuid4().hex[:10]).strip()[:40]
 
     with ROOMS_LOCK:
         cleanup_old_rooms()
@@ -170,10 +217,33 @@ def room_join():
             return jsonify({"error": "Group not found or has ended."}), 404
         if room["password"] != password:
             return jsonify({"error": "Incorrect 4-digit password."}), 403
-        if room["members"] >= room["maxMembers"]:
+
+        prune_members(room)
+        if member_id not in room["memberSessions"] and room["members"] >= room["maxMembers"]:
             return jsonify({"error": f"Group is full (max {room['maxMembers']} members)."}), 403
 
-        room["members"] += 1
+        room["memberSessions"][member_id] = {
+            "nickname": nickname,
+            "lastSeen": time.time(),
+        }
+        room["updatedAt"] = time.time()
+        payload = serialize_room(room)
+        payload["memberId"] = member_id
+        return jsonify({"room": payload, "memberId": member_id})
+
+
+@app.route("/room/leave", methods=["POST"])
+def room_leave():
+    data = request.get_json(silent=True) or {}
+    code = str(data.get("code", "")).strip().upper()
+    member_id = str(data.get("memberId") or "").strip()
+
+    with ROOMS_LOCK:
+        room = ROOMS.get(code)
+        if not room:
+            return jsonify({"ok": True})
+        if member_id and member_id in room["memberSessions"]:
+            room["memberSessions"].pop(member_id, None)
         room["updatedAt"] = time.time()
         return jsonify({"room": serialize_room(room)})
 
@@ -181,10 +251,24 @@ def room_join():
 @app.route("/room/state", methods=["GET"])
 def room_state():
     code = str(request.args.get("code", "")).strip().upper()
+    member_id = str(request.args.get("memberId", "")).strip()
+
     with ROOMS_LOCK:
         room = ROOMS.get(code)
         if not room:
             return jsonify({"error": "Group not found."}), 404
+
+        if member_id:
+            if member_id in room["memberSessions"]:
+                room["memberSessions"][member_id]["lastSeen"] = time.time()
+            else:
+                prune_members(room)
+                if room["members"] < room["maxMembers"]:
+                    room["memberSessions"][member_id] = {
+                        "nickname": "Member",
+                        "lastSeen": time.time(),
+                    }
+
         return jsonify({"room": serialize_room(room)})
 
 
@@ -193,11 +277,15 @@ def room_command():
     data = request.get_json(silent=True) or {}
     code = str(data.get("code", "")).strip().upper()
     action = str(data.get("action", "")).strip()
+    member_id = str(data.get("memberId") or "").strip()
 
     with ROOMS_LOCK:
         room = ROOMS.get(code)
         if not room:
             return jsonify({"error": "Group not found."}), 404
+
+        if member_id and member_id in room["memberSessions"]:
+            room["memberSessions"][member_id]["lastSeen"] = time.time()
 
         mode = data.get("controlMode")
         if mode not in ("approval", "direct") and isinstance(data.get("approvalRequired"), bool):
@@ -210,6 +298,8 @@ def room_command():
             tracks=data.get("tracks"),
             repeat_mode=data.get("repeatMode"),
             control_mode=mode,
+            current_time=data.get("currentTime"),
+            duration=data.get("duration"),
         )
         return jsonify({"room": serialize_room(room)})
 
@@ -218,15 +308,21 @@ def room_command():
 def room_request():
     data = request.get_json(silent=True) or {}
     code = str(data.get("code", "")).strip().upper()
+    action = str(data.get("action", "select")).strip()
 
     with ROOMS_LOCK:
         room = ROOMS.get(code)
         if not room:
             return jsonify({"error": "Group not found."}), 404
 
+        # Play and Pause execute directly without waiting for approval
+        if action in ("play", "pause"):
+            apply_room_action(room, action=action, index=data.get("index"))
+            return jsonify({"room": serialize_room(room)})
+
         req_item = {
             "id": uuid.uuid4().hex[:10],
-            "action": str(data.get("action", "select")),
+            "action": action,
             "index": data.get("index"),
             "trackName": data.get("trackName"),
             "repeatMode": data.get("repeatMode"),
@@ -348,7 +444,6 @@ def extract_audio():
         with open(filepath, "rb") as f:
             audio_bytes = f.read()
 
-        from io import BytesIO
         return send_file(
             BytesIO(audio_bytes),
             mimetype=mimetype,
