@@ -1,4 +1,5 @@
 import glob
+import json
 import os
 import re
 import shutil
@@ -6,6 +7,8 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 import uuid
 from io import BytesIO
 
@@ -16,6 +19,8 @@ app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
 COOKIES_SECRET_PATH = "/etc/secrets/cookies.txt"
+RAPIDAPI_KEY = os.environ.get("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_HOST = "youtube-mp310.p.rapidapi.com"
 MAX_AUDIO_BYTES = 50 * 1024 * 1024
 ROOM_TTL_SECONDS = 6 * 3600
 MEMBER_TIMEOUT_SECONDS = 15
@@ -31,7 +36,6 @@ def prune_members(room):
         if now - meta["lastSeen"] <= MEMBER_TIMEOUT_SECONDS
     }
     room["memberSessions"] = active
-    # Count Host (1) + active connected members
     room["members"] = 1 + len(active)
 
 
@@ -114,7 +118,6 @@ def apply_room_action(
         if control_mode in ("approval", "direct"):
             room["controlMode"] = control_mode
     elif action == "progress":
-        # Host heartbeat updating live playback time without bumping commandSeq
         if current_time is not None:
             room["currentTime"] = max(0.0, float(current_time))
         if duration is not None:
@@ -138,6 +141,7 @@ def health():
     return jsonify({
         "status": "ok",
         "service": "Studio.2.O Audio Backend",
+        "rapidapi_configured": bool(os.environ.get("RAPIDAPI_KEY", "").strip()),
         "cookies_loaded": os.path.exists(COOKIES_SECRET_PATH),
     })
 
@@ -315,7 +319,6 @@ def room_request():
         if not room:
             return jsonify({"error": "Group not found."}), 404
 
-        # Play and Pause execute directly without waiting for approval
         if action in ("play", "pause"):
             apply_room_action(room, action=action, index=data.get("index"))
             return jsonify({"room": serialize_room(room)})
@@ -377,6 +380,57 @@ def normalize_url(raw_url):
     return url
 
 
+def is_youtube_url(url):
+    return bool(re.search(r"(?:youtube\.com|youtu\.be)/", url, re.IGNORECASE))
+
+
+def extract_via_rapidapi(youtube_url):
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip()
+    if not api_key:
+        return None, "RAPIDAPI_KEY not configured"
+
+    encoded = urllib.parse.urlencode({"url": youtube_url})
+    api_url = f"https://{RAPIDAPI_HOST}/download/mp3?{encoded}"
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "x-rapidapi-key": api_key,
+            "x-rapidapi-host": RAPIDAPI_HOST,
+            "User-Agent": "Studio2O-Backend/1.0",
+        },
+        method="GET",
+    )
+
+    with urllib.request.urlopen(req, timeout=25) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+
+    dl_url = (
+        data.get("downloadUrl")
+        or data.get("download_url")
+        or data.get("link")
+        or data.get("url")
+        or data.get("dlink")
+        or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("downloadUrl")
+    )
+    if not dl_url or not str(dl_url).startswith("http"):
+        return None, f"RapidAPI did not return a download link: {data}"
+
+    dl_req = urllib.request.Request(
+        str(dl_url),
+        headers={"User-Agent": "Mozilla/5.0"},
+        method="GET",
+    )
+    with urllib.request.urlopen(dl_req, timeout=45) as audio_resp:
+        audio_bytes = audio_resp.read(MAX_AUDIO_BYTES + 1)
+        if len(audio_bytes) > MAX_AUDIO_BYTES:
+            return None, "Audio file exceeds 50 MB limit."
+        content_type = audio_resp.headers.get("Content-Type", "audio/mpeg").split(";")[0].strip()
+        if not content_type.startswith("audio/"):
+            content_type = "audio/mpeg"
+        return (audio_bytes, content_type), None
+
+
 @app.route("/extract-audio", methods=["POST"])
 def extract_audio():
     data = request.get_json(silent=True) or {}
@@ -385,8 +439,25 @@ def extract_audio():
         return jsonify({"error": "Missing URL"}), 400
 
     url = normalize_url(raw_url)
-    tmpdir = tempfile.mkdtemp(prefix="studio_audio_")
 
+    # 1. Fast path for YouTube: RapidAPI (no weekly cookies needed)
+    if is_youtube_url(url):
+        try:
+            result, err = extract_via_rapidapi(url)
+            if result is not None:
+                audio_bytes, mimetype = result
+                ext = ".mp3" if "mpeg" in mimetype else ".m4a"
+                return send_file(
+                    BytesIO(audio_bytes),
+                    mimetype=mimetype,
+                    as_attachment=False,
+                    download_name=f"audio{ext}",
+                )
+        except Exception:
+            pass
+
+    # 2. Fallback / non-YouTube links: yt-dlp
+    tmpdir = tempfile.mkdtemp(prefix="studio_audio_")
     try:
         out_template = os.path.join(tmpdir, "track.%(ext)s")
         cmd = [
