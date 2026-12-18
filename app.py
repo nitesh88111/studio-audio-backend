@@ -377,6 +377,9 @@ def normalize_url(raw_url):
     m = re.match(r"https?://(?:www\.|m\.)?youtube\.com/shorts/([A-Za-z0-9_-]+)", url)
     if m:
         return f"https://www.youtube.com/watch?v={m.group(1)}"
+    m2 = re.match(r"https?://(?:www\.)?youtu\.be/([A-Za-z0-9_-]+)", url)
+    if m2:
+        return f"https://www.youtube.com/watch?v={m2.group(1)}"
     return url
 
 
@@ -395,56 +398,77 @@ def extract_via_rapidapi(youtube_url):
     )
     encoded = urllib.parse.urlencode({"url": youtube_url})
     api_url = f"https://{RAPIDAPI_HOST}/download/mp3?{encoded}"
-    req = urllib.request.Request(
-        api_url,
-        headers={
-            "x-rapidapi-key": api_key,
-            "x-rapidapi-host": RAPIDAPI_HOST,
-            "Accept": "application/json",
-            "User-Agent": browser_ua,
-        },
-        method="GET",
-    )
 
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:250]
-        return None, f"RapidAPI API step HTTP {exc.code}: {body}"
+    last_err = "Unknown RapidAPI error"
+    for attempt in range(3):
+        if attempt > 0:
+            time.sleep(1.5)
 
-    dl_url = (
-        data.get("downloadUrl")
-        or data.get("download_url")
-        or data.get("link")
-        or data.get("url")
-        or data.get("dlink")
-        or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("downloadUrl")
-    )
-    if not dl_url or not str(dl_url).startswith("http"):
-        return None, f"No download link in response: {data}"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "x-rapidapi-key": api_key,
+                "x-rapidapi-host": RAPIDAPI_HOST,
+                "Accept": "application/json",
+                "User-Agent": browser_ua,
+            },
+            method="GET",
+        )
 
-    dl_req = urllib.request.Request(
-        str(dl_url),
-        headers={
-            "User-Agent": browser_ua,
-            "Accept": "*/*",
-        },
-        method="GET",
-    )
-    try:
-        with urllib.request.urlopen(dl_req, timeout=45) as audio_resp:
-            audio_bytes = audio_resp.read(MAX_AUDIO_BYTES + 1)
-            if len(audio_bytes) > MAX_AUDIO_BYTES:
-                return None, "Audio file exceeds 50 MB limit."
-            content_type = audio_resp.headers.get("Content-Type", "audio/mpeg").split(";")[0].strip()
-            if not content_type.startswith("audio/"):
-                content_type = "audio/mpeg"
-            return (audio_bytes, content_type), None
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:250]
-        return None, f"Audio download step HTTP {exc.code}: {body}"
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:250]
+            last_err = f"RapidAPI API step HTTP {exc.code}: {body}"
+            if exc.code in (500, 502, 503, 504):
+                continue
+            return None, last_err
+        except Exception as exc:
+            last_err = f"RapidAPI API error: {exc}"
+            continue
+
+        dl_url = (
+            data.get("downloadUrl")
+            or data.get("download_url")
+            or data.get("link")
+            or data.get("url")
+            or data.get("dlink")
+            or (data.get("data", {}) if isinstance(data.get("data"), dict) else {}).get("downloadUrl")
+        )
+        if not dl_url or not str(dl_url).startswith("http"):
+            last_err = f"No download link in response: {data}"
+            continue
+
+        dl_req = urllib.request.Request(
+            str(dl_url),
+            headers={
+                "User-Agent": browser_ua,
+                "Accept": "*/*",
+            },
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(dl_req, timeout=45) as audio_resp:
+                audio_bytes = audio_resp.read(MAX_AUDIO_BYTES + 1)
+                if len(audio_bytes) > MAX_AUDIO_BYTES:
+                    return None, "Audio file exceeds 50 MB limit."
+                content_type = audio_resp.headers.get("Content-Type", "audio/mpeg").split(";")[0].strip()
+                if not content_type.startswith("audio/"):
+                    content_type = "audio/mpeg"
+                return (audio_bytes, content_type), None
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")[:250]
+            last_err = f"Audio download step HTTP {exc.code}: {body}"
+            if exc.code in (500, 502, 503, 504):
+                continue
+            return None, last_err
+        except Exception as exc:
+            last_err = f"Audio download error: {exc}"
+            continue
+
+    return None, last_err
 
 
 @app.route("/extract-audio", methods=["POST"])
