@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -388,6 +389,10 @@ def extract_via_rapidapi(youtube_url):
     if not api_key:
         return None, "RAPIDAPI_KEY not configured"
 
+    browser_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    )
     encoded = urllib.parse.urlencode({"url": youtube_url})
     api_url = f"https://{RAPIDAPI_HOST}/download/mp3?{encoded}"
     req = urllib.request.Request(
@@ -395,14 +400,19 @@ def extract_via_rapidapi(youtube_url):
         headers={
             "x-rapidapi-key": api_key,
             "x-rapidapi-host": RAPIDAPI_HOST,
-            "User-Agent": "Studio2O-Backend/1.0",
+            "Accept": "application/json",
+            "User-Agent": browser_ua,
         },
         method="GET",
     )
 
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        data = json.loads(raw)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:250]
+        return None, f"RapidAPI API step HTTP {exc.code}: {body}"
 
     dl_url = (
         data.get("downloadUrl")
@@ -417,17 +427,24 @@ def extract_via_rapidapi(youtube_url):
 
     dl_req = urllib.request.Request(
         str(dl_url),
-        headers={"User-Agent": "Mozilla/5.0"},
+        headers={
+            "User-Agent": browser_ua,
+            "Accept": "*/*",
+        },
         method="GET",
     )
-    with urllib.request.urlopen(dl_req, timeout=45) as audio_resp:
-        audio_bytes = audio_resp.read(MAX_AUDIO_BYTES + 1)
-        if len(audio_bytes) > MAX_AUDIO_BYTES:
-            return None, "Audio file exceeds 50 MB limit."
-        content_type = audio_resp.headers.get("Content-Type", "audio/mpeg").split(";")[0].strip()
-        if not content_type.startswith("audio/"):
-            content_type = "audio/mpeg"
-        return (audio_bytes, content_type), None
+    try:
+        with urllib.request.urlopen(dl_req, timeout=45) as audio_resp:
+            audio_bytes = audio_resp.read(MAX_AUDIO_BYTES + 1)
+            if len(audio_bytes) > MAX_AUDIO_BYTES:
+                return None, "Audio file exceeds 50 MB limit."
+            content_type = audio_resp.headers.get("Content-Type", "audio/mpeg").split(";")[0].strip()
+            if not content_type.startswith("audio/"):
+                content_type = "audio/mpeg"
+            return (audio_bytes, content_type), None
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:250]
+        return None, f"Audio download step HTTP {exc.code}: {body}"
 
 
 @app.route("/extract-audio", methods=["POST"])
@@ -439,7 +456,6 @@ def extract_audio():
 
     url = normalize_url(raw_url)
 
-    # YouTube links use RapidAPI directly and surface exact error if it fails
     if is_youtube_url(url):
         try:
             result, rapid_err = extract_via_rapidapi(url)
@@ -452,11 +468,10 @@ def extract_audio():
                     as_attachment=False,
                     download_name=f"audio{ext}",
                 )
-            return jsonify({"error": f"RapidAPI: {rapid_err}"}), 400
+            return jsonify({"error": f"{rapid_err}"}), 400
         except Exception as exc:
             return jsonify({"error": f"RapidAPI error: {exc}"}), 400
 
-    # Non-YouTube links (Instagram, SoundCloud, etc.) use yt-dlp
     tmpdir = tempfile.mkdtemp(prefix="studio_audio_")
     try:
         out_template = os.path.join(tmpdir, "track.%(ext)s")
